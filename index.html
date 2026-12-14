@@ -5689,6 +5689,16 @@ function ContaModal({ ctx, initTipo, conta }) {
   const itensValidos = itens.filter(it => (it.nome||'').trim() && toNum(it.quantidade)>0 && toNum(it.valor)>0);
   const totalItens = itensValidos.reduce((s,it)=>s+toNum(it.valor),0);
 
+  // ── Itens Vendidos (somente tipo='receber') ───────────────────────────────
+  const itensVendidosValidos = itensVendidos.filter(iv => {
+    const s = (ctx.sabores||[]).find(s => s.id===iv.saborId || s.nome===iv.nome);
+    return s && toNum(iv.quantidade)>0 && toNum(iv.valorUnit)>0;
+  });
+  const totalVendidos = itensVendidosValidos.reduce((s,iv) => s + toNum(iv.quantidade)*toNum(iv.valorUnit), 0);
+  const addItemV    = () => setItensVendidos(p => [...p, {saborId:'',nome:'',quantidade:'',valorUnit:''}]);
+  const removeItemV = (idx) => setItensVendidos(p => p.filter((_,i)=>i!==idx));
+  const updateItemV = (idx, patch) => setItensVendidos(p => p.map((iv,i) => i!==idx ? iv : {...iv,...patch}));
+
   const ok = multiMode
     ? itensValidos.length>0
     : showItensV
@@ -5766,16 +5776,6 @@ function ContaModal({ ctx, initTipo, conta }) {
       return next;
     }));
   };
-
-  // ── Itens Vendidos (somente tipo='receber') ───────────────────────────────
-  const itensVendidosValidos = itensVendidos.filter(iv => {
-    const s = (ctx.sabores||[]).find(s => s.id===iv.saborId || s.nome===iv.nome);
-    return s && toNum(iv.quantidade)>0 && toNum(iv.valorUnit)>0;
-  });
-  const totalVendidos = itensVendidosValidos.reduce((s,iv) => s + toNum(iv.quantidade)*toNum(iv.valorUnit), 0);
-  const addItemV    = () => setItensVendidos(p => [...p, {saborId:'',nome:'',quantidade:'',valorUnit:''}]);
-  const removeItemV = (idx) => setItensVendidos(p => p.filter((_,i)=>i!==idx));
-  const updateItemV = (idx, patch) => setItensVendidos(p => p.map((iv,i) => i!==idx ? iv : {...iv,...patch}));
 
   const save = () => {
     if (multiMode) {
