@@ -571,8 +571,13 @@ function App({ currentUserEmail, onLogout }) {
 
   const addTrans  = t => setTrans(p  => [{...t,  id:genId()}, ...p]);
   const addOrder  = o => {
-    const nId = genId(); const ord = {...o, id:nId, createdAt:today()};
+    const nId = genId();
+    // Estoque baixa na CRIAÇÃO do pedido (pegou ou reservou, já sai do
+    // estoque — pago ou em aberto não muda nada). Só volta se cancelar.
+    const debita = o.status!=='cancelled' && o.status!=='cancelado';
+    const ord = {...o, id:nId, createdAt:today(), estoqueDebitado: debita ? true : (o.estoqueDebitado||false)};
     setOrders(p => [ord, ...p]);
+    if (debita) debitarEstoquePedido(ord.items||[]);
   };
   const addEvent  = e => setEvents(p => [{...e,  id:genId(), createdAt:today()}, ...p]);
   const updOrder  = (id,d) => {
@@ -581,13 +586,12 @@ function App({ currentUserEmail, onLogout }) {
     if (d.status==='delivered' && !d.paid) {
       setContas(p => p.map(c => c.origemId===id&&c.tipo==='receber'&&!c.pago ? {...c,vencimento:today()} : c));
     }
-    // Debita o estoque assim que o pedido entra em "Confirmado" OU "Entregue"
-    // (o que vier primeiro — o botão "Pago" pula direto de Pendente pra
-    // Entregue sem passar por Confirmado, então não dá pra checar só um dos
-    // dois). Se sair desses dois status sem ter virado venda (volta pra
-    // pendente ou é cancelado), repõe o estoque.
+    // Estoque já baixa na criação do pedido (ver addOrder): pendente também
+    // é reserva. Só repõe ao CANCELAR; voltar pra pendente não repõe.
+    // Pedidos antigos (criados antes desta regra, sem estoqueDebitado)
+    // debitam na primeira mudança para um status ativo.
     if (old && d.status && d.status!==old.status) {
-      const DEBITA = ['confirmed','delivered'];
+      const DEBITA = ['pending','confirmed','delivered'];
       const entrouEmDebito = DEBITA.includes(d.status) && !DEBITA.includes(old.status);
       const saiuDoDebito   = !DEBITA.includes(d.status) && DEBITA.includes(old.status);
       if (entrouEmDebito && !old.estoqueDebitado) {
@@ -977,11 +981,12 @@ function App({ currentUserEmail, onLogout }) {
               status: 'pending',
               paid: false,
               createdAt: today(),
-              fromCardapio: true
+              fromCardapio: true,
+              estoqueDebitado: true
             };
             setOrders(p => [newOrder,...p]);
-            // Estoque só é debitado quando o pedido for confirmado (ver updOrder) —
-            // assim os itens só "saem" depois de você revisar e confirmar o pedido.
+            // Estoque baixa na criação/reserva do pedido; só volta se cancelar.
+            debitarEstoquePedido(orderItems);
             window.__fsdb.collection('fp_pedidos').doc(docId).update({status:'importado'}).catch(()=>{});
             added++;
           });
@@ -2088,21 +2093,31 @@ function Orders({ ctx }) {
         const eventosExpress = ctx.events.filter(e=>e.type==='express'&&!e.paid&&e.status!=='cancelado'&&Array.isArray(e.items)&&e.items.length>0);
         if(pedidosAtivos.length===0&&eventosExpress.length===0) return null;
 
-        const totais={};
+        const totais={}; const aDebitar={};
         pedidosAtivos.forEach(o=>(o.items||[]).forEach(item=>{
           const nome=item.productName; if(!nome)return;
           totais[nome]=(totais[nome]||0)+(item.qty||1);
+          if(!o.estoqueDebitado) aDebitar[nome]=(aDebitar[nome]||0)+(item.qty||1);
         }));
         eventosExpress.forEach(e=>(e.items||[]).forEach(item=>{
           const nome=item.productName; if(!nome)return;
           totais[nome]=(totais[nome]||0)+(item.qty||1);
+          if(!e.estoqueDebitado) aDebitar[nome]=(aDebitar[nome]||0)+(item.qty||1);
         }));
+        // Sabor com estoque negativo (reserva maior que o estoque) também
+        // precisa produzir, mesmo sem pedido novo.
+        Object.entries(ctx.estoqueData||{}).forEach(([nome,est])=>{
+          if(typeof est==='number'&&est<0&&totais[nome]===undefined) totais[nome]=0;
+        });
 
         const linhas=Object.entries(totais).map(([nome,pedido])=>{
           const est=ctx.estoqueData[nome];
           const semCtrl=est===undefined||est===null;
           const emEstoque=semCtrl?0:Math.max(0,est);
-          return{nome,pedido,emEstoque,semCtrl,produzir:Math.max(0,pedido-emEstoque)};
+          // Quem já debitou já saiu do estoque: produzir = demanda ainda não
+          // debitada menos o estoque real (negativo = falta das reservas).
+          const produzir=semCtrl?(aDebitar[nome]||0):Math.max(0,(aDebitar[nome]||0)-est);
+          return{nome,pedido,emEstoque,semCtrl,produzir};
         }).sort((a,b)=>b.produzir-a.produzir);
         const totalProduzir=linhas.reduce((s,l)=>s+l.produzir,0);
 
@@ -2869,9 +2884,9 @@ function OrderDetail({ ctx, order }) {
   if(!order)return null;
   const setStatus=s=>{
     ctx.updOrder(order.id,{status:s});
-    // Espelha localmente o efeito no estoque (debita ao confirmar OU entregar,
-    // repõe se voltar pra pendente/cancelado) pra refletir na UI.
-    const DEBITA = ['confirmed','delivered'];
+    // Espelha localmente o efeito no estoque (já debitado desde a criação;
+    // só repõe ao cancelar) pra refletir na UI.
+    const DEBITA = ['pending','confirmed','delivered'];
     let estoqueDebitado = cur.estoqueDebitado;
     if (DEBITA.includes(s) && !DEBITA.includes(cur.status) && !estoqueDebitado) estoqueDebitado = true;
     else if (!DEBITA.includes(s) && DEBITA.includes(cur.status) && estoqueDebitado) estoqueDebitado = false;
@@ -5689,16 +5704,6 @@ function ContaModal({ ctx, initTipo, conta }) {
   const itensValidos = itens.filter(it => (it.nome||'').trim() && toNum(it.quantidade)>0 && toNum(it.valor)>0);
   const totalItens = itensValidos.reduce((s,it)=>s+toNum(it.valor),0);
 
-  // ── Itens Vendidos (somente tipo='receber') ───────────────────────────────
-  const itensVendidosValidos = itensVendidos.filter(iv => {
-    const s = (ctx.sabores||[]).find(s => s.id===iv.saborId || s.nome===iv.nome);
-    return s && toNum(iv.quantidade)>0 && toNum(iv.valorUnit)>0;
-  });
-  const totalVendidos = itensVendidosValidos.reduce((s,iv) => s + toNum(iv.quantidade)*toNum(iv.valorUnit), 0);
-  const addItemV    = () => setItensVendidos(p => [...p, {saborId:'',nome:'',quantidade:'',valorUnit:''}]);
-  const removeItemV = (idx) => setItensVendidos(p => p.filter((_,i)=>i!==idx));
-  const updateItemV = (idx, patch) => setItensVendidos(p => p.map((iv,i) => i!==idx ? iv : {...iv,...patch}));
-
   const ok = multiMode
     ? itensValidos.length>0
     : showItensV
@@ -5776,6 +5781,16 @@ function ContaModal({ ctx, initTipo, conta }) {
       return next;
     }));
   };
+
+  // ── Itens Vendidos (somente tipo='receber') ───────────────────────────────
+  const itensVendidosValidos = itensVendidos.filter(iv => {
+    const s = (ctx.sabores||[]).find(s => s.id===iv.saborId || s.nome===iv.nome);
+    return s && toNum(iv.quantidade)>0 && toNum(iv.valorUnit)>0;
+  });
+  const totalVendidos = itensVendidosValidos.reduce((s,iv) => s + toNum(iv.quantidade)*toNum(iv.valorUnit), 0);
+  const addItemV    = () => setItensVendidos(p => [...p, {saborId:'',nome:'',quantidade:'',valorUnit:''}]);
+  const removeItemV = (idx) => setItensVendidos(p => p.filter((_,i)=>i!==idx));
+  const updateItemV = (idx, patch) => setItensVendidos(p => p.map((iv,i) => i!==idx ? iv : {...iv,...patch}));
 
   const save = () => {
     if (multiMode) {
